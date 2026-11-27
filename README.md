@@ -1,4 +1,4 @@
-# GitHub HTML Preview（トークンなし）
+# GitHub HTML Preview
 
 GitHub の `.html` ファイルを表示する Chrome 拡張機能。PR の変更の画面（Files changed）では、差分のコードの代わりにその場でプレビューを出す。ファイルの画面では新しいタブで表示する。
 
