@@ -220,36 +220,41 @@
     return { html: doctype + doc.documentElement.outerHTML, title: doc.title };
   }
 
-  // target は { rawUrl, pageUrl }。pageUrl は GitHub のファイルの画面（blob）の URL。
-  async function preview(target, button) {
+  // target は { rawUrl, pageUrl } を返す関数。pageUrl は GitHub のファイルの画面（blob）の URL。
+  async function buildPreview(target) {
+    const { rawUrl, pageUrl } = await target();
+    const fetcher = createFetcher();
+    const source = await fetcher.text(rawUrl);
+    if (source == null) throw new Error(`ファイルを取れませんでした: ${fetcher.failures.join(", ")}`);
+    const { html, title } = await buildPreviewHtml(source, rawUrl, pageUrl, fetcher);
+    const fileName = decodeURIComponent(new URL(pageUrl).pathname.split("/").pop());
+    return { html, title: title || fileName, sourceUrl: pageUrl, failures: fetcher.failures };
+  }
+
+  async function openInNewTab(built) {
+    const response = await chrome.runtime.sendMessage({ type: "open-preview", ...built });
+    if (!response?.ok) throw new Error(response?.error || "プレビューのタブを開けませんでした");
+  }
+
+  async function withBusyButton(button, label, task) {
     if (button) {
       button.disabled = true;
       button.textContent = "読み込み中…";
     }
     try {
-      const { rawUrl, pageUrl } = await target();
-      const fetcher = createFetcher();
-      const source = await fetcher.text(rawUrl);
-      if (source == null) throw new Error(`ファイルを取れませんでした: ${fetcher.failures.join(", ")}`);
-      const { html, title } = await buildPreviewHtml(source, rawUrl, pageUrl, fetcher);
-      const fileName = decodeURIComponent(new URL(pageUrl).pathname.split("/").pop());
-      const response = await chrome.runtime.sendMessage({
-        type: "open-preview",
-        html,
-        title: title || fileName,
-        sourceUrl: pageUrl,
-        failures: fetcher.failures,
-      });
-      if (!response?.ok) throw new Error(response?.error || "プレビューのタブを開けませんでした");
+      await task();
     } catch (error) {
       alert(`プレビューできませんでした。\n${error.message}`);
     } finally {
       if (button) {
         button.disabled = false;
-        button.textContent = LABEL;
+        button.textContent = label;
       }
     }
   }
+
+  const preview = (target, button) =>
+    withBusyButton(button, LABEL, async () => openInNewTab(await buildPreview(target)));
 
   const currentBlobTarget = async () => ({ rawUrl: rawFileUrl(), pageUrl: location.href });
 
@@ -273,8 +278,31 @@
   }
 
   // --- PR の変更の画面（/pull/N/changes と /pull/N/files） ---
+  // .html のファイルは、差分のコードの部分を隠して、その場所にプレビューを出す（初めはプレビュー）。
 
-  const PR_BUTTON_CLASS = "gh-html-preview-no-token-pr-button";
+  const PR_CONTROLS_CLASS = "gh-html-preview-no-token-pr-controls";
+  const PREVIEW_WRAP_CLASS = "gh-html-preview-no-token-inline";
+  const PREVIEWING_CLASS = "gh-html-preview-no-token-previewing";
+  const MAX_HEIGHT_RATIO = 0.85;
+
+  // 画面を移ったり、GitHub が差分を描き直したりしても、ファイルごとの表示の切り替えと取ったものを保つ。
+  const showCodeByPath = new Map();
+  const builtByRawUrl = new Map();
+  const headOidByPage = new Map();
+
+  function injectInlineStyle() {
+    if (document.getElementById(`${PREVIEW_WRAP_CLASS}-style`)) return;
+    const style = document.createElement("style");
+    style.id = `${PREVIEW_WRAP_CLASS}-style`;
+    style.textContent = `
+      .${PREVIEWING_CLASS} > :not([data-ghp-header]):not(.${PREVIEW_WRAP_CLASS}) { display: none !important; }
+      .${PREVIEW_WRAP_CLASS} { border: 1px solid var(--borderColor-default, #d0d7de); border-top: 0;
+        border-radius: 0 0 6px 6px; overflow: hidden; background: #fff; }
+      .${PREVIEW_WRAP_CLASS} iframe { display: block; width: 100%; height: 480px; border: 0; background: #fff; }
+      .${PREVIEW_WRAP_CLASS} [data-ghp-status] { padding: 16px; color: var(--fgColor-muted, #57606a); font-size: 13px; }
+    `;
+    document.head.append(style);
+  }
 
   function pullRequestPath() {
     const match = location.pathname.match(/^\/([^/]+)\/([^/]+)\/pull\/(\d+)\/(changes|files)\b/);
@@ -286,54 +314,177 @@
   }
 
   // 変更の画面には各ファイルを開くリンクが無いので、PR の最新コミットのファイルを指す。
-  // 押した時点の画面を取り直して読むのは、画面を移ったり push されたりして、
-  // 最初に読み込んだときの値が古くなっていることがあるため。
-  async function pullRequestHeadOid() {
-    const pick = (text) => text.match(/"headOid":"([0-9a-f]{40})"/)?.[1];
-    const response = await fetch(location.href, { headers: { Accept: "text/html" } });
-    const fromPage = response.ok ? pick(await response.text()) : null;
-    const oid = fromPage || pick(Array.from(
-      document.querySelectorAll('script[data-target="react-app.embeddedData"]'), (s) => s.textContent).join("\n"));
-    if (!oid) throw new Error("PR の最新のコミットが分かりませんでした。ページを読み直してください。");
-    return oid;
+  // ページを取り直して読むのは、画面を移ったり push されたりして、
+  // 最初に読み込んだときの値が古くなっていることがあるため。ページの URL ごとに 1 回だけ取る。
+  function pullRequestHeadOid() {
+    const pageKey = location.pathname;
+    if (!headOidByPage.has(pageKey)) {
+      headOidByPage.set(pageKey, (async () => {
+        const pick = (text) => text.match(/"headOid":"([0-9a-f]{40})"/)?.[1];
+        const response = await fetch(location.href, { headers: { Accept: "text/html" } });
+        const oid = (response.ok ? pick(await response.text()) : null) || pick(Array.from(
+          document.querySelectorAll('script[data-target="react-app.embeddedData"]'), (s) => s.textContent).join("\n"));
+        if (!oid) throw new Error("PR の最新のコミットが分かりませんでした。ページを読み直してください。");
+        return oid;
+      })().catch((error) => {
+        headOidByPage.delete(pageKey);
+        throw error;
+      }));
+    }
+    return headOidByPage.get(pageKey);
   }
 
   function diffHeaderFilePath(header) {
-    const classic = header.getAttribute("data-path") || header.closest("[data-tagsearch-path]")?.getAttribute("data-tagsearch-path");
+    const classic = header.getAttribute("data-path");
     if (classic) return classic;
     const code = header.querySelector("h3 a code, h3 code, [class*='file-name'] code");
     // GitHub はパスの前後に向きを固定する見えない文字（U+200E）を入れている。
     return code ? code.textContent.replace(/[\u200e\u200f]/g, "").trim() : null;
   }
 
-  function ensurePullRequestButtons() {
+  // 見出しとコードの部分をまとめて持つ要素と、その中で見出しを含む子を探す。
+  function diffParts(header) {
+    const container = header.closest('[role="region"]') || header.closest(".file");
+    if (!container) return null;
+    const headerChild = [...container.children].find((child) => child.contains(header));
+    return headerChild ? { container, headerChild } : null;
+  }
+
+  function pullRequestTarget(pr, path, header) {
+    // 古い作りの画面（/files）は、各ファイルの見出しに「View file」のリンクがあるので、それを使う。
+    const viewFile = [...header.querySelectorAll('a[href*="/blob/"]')].find((link) => {
+      try {
+        return decodeURIComponent(new URL(link.href).pathname).endsWith(`/${path}`);
+      } catch {
+        return false;
+      }
+    });
+    if (viewFile) {
+      const pageUrl = new URL(viewFile.href);
+      pageUrl.hash = "";
+      return async () => ({ rawUrl: pageUrl.href.replace("/blob/", "/raw/"), pageUrl: pageUrl.href });
+    }
+    return async () => {
+      const oid = await pullRequestHeadOid();
+      const base = `${location.origin}/${pr.owner}/${pr.repo}`;
+      return { rawUrl: `${base}/raw/${oid}/${encodePath(path)}`, pageUrl: `${base}/blob/${oid}/${encodePath(path)}` };
+    };
+  }
+
+  function buildOnce(target) {
+    return (async () => {
+      const resolved = await target();
+      if (!builtByRawUrl.has(resolved.rawUrl)) {
+        builtByRawUrl.set(resolved.rawUrl, buildPreview(async () => resolved).catch((error) => {
+          builtByRawUrl.delete(resolved.rawUrl);
+          throw error;
+        }));
+      }
+      return builtByRawUrl.get(resolved.rawUrl);
+    })();
+  }
+
+  function renderInline(wrap, target) {
+    const status = document.createElement("div");
+    status.dataset.ghpStatus = "";
+    status.textContent = "プレビューを読み込み中…";
+    const iframe = document.createElement("iframe");
+    iframe.title = "HTML のプレビュー";
+    iframe.hidden = true;
+    wrap.replaceChildren(status, iframe);
+    const sandboxReady = new Promise((resolve) => iframe.addEventListener("load", resolve, { once: true }));
+    iframe.src = chrome.runtime.getURL("sandbox.html");
+    Promise.all([buildOnce(target), sandboxReady]).then(([built]) => {
+      iframe.contentWindow.postMessage({ type: "render", html: built.html }, "*");
+      iframe.hidden = false;
+      if (built.failures.length) {
+        status.textContent = `読めなかったファイル ${built.failures.length} 件: ${built.failures.join(", ")}`;
+      } else {
+        status.remove();
+      }
+    }).catch((error) => {
+      status.textContent = `プレビューできませんでした。${error.message}`;
+      iframe.remove();
+    });
+  }
+
+  // sandbox の中の HTML が知らせる高さに合わせる。中身が 100vh を使うと高さが伸び続けるので、画面の高さで抑える。
+  window.addEventListener("message", (event) => {
+    if (event.data?.type !== "gh-html-preview:height") return;
+    for (const iframe of document.querySelectorAll(`.${PREVIEW_WRAP_CLASS} iframe`)) {
+      if (iframe.contentWindow !== event.source) continue;
+      const height = Math.min(Math.max(Number(event.data.height) || 0, 120), window.innerHeight * MAX_HEIGHT_RATIO);
+      iframe.style.height = `${Math.ceil(height)}px`;
+    }
+  });
+
+  function makeHeaderButton(className, label, title) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = className;
+    button.textContent = label;
+    button.title = title;
+    return button;
+  }
+
+  function ensurePullRequestPreviews() {
     const pr = pullRequestPath();
     if (!pr) return;
+    injectInlineStyle();
     const headers = document.querySelectorAll("[class*='diff-file-header'], .file-header[data-path]");
     for (const header of headers) {
-      if (header.querySelector(`.${PR_BUTTON_CLASS}`)) continue;
       const path = diffHeaderFilePath(header);
       if (!path || !/\.html?$/i.test(path)) continue;
-      const viewed = header.querySelector('[data-telemetry-action$="toggle_viewed"], .js-reviewed-toggle');
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = `${PR_BUTTON_CLASS} ${viewed?.className || "btn btn-sm"}`;
-      button.textContent = LABEL;
-      button.title = "この HTML の PR の最新コミットの版を新しいタブで表示（トークンなし）";
-      button.style.marginRight = "8px";
-      button.addEventListener("click", () => preview(async () => {
-        const oid = await pullRequestHeadOid();
-        const base = `${location.origin}/${pr.owner}/${pr.repo}`;
-        return { rawUrl: `${base}/raw/${oid}/${encodePath(path)}`, pageUrl: `${base}/blob/${oid}/${encodePath(path)}` };
-      }, button));
-      if (viewed) viewed.before(button);
-      else header.append(button);
+      const parts = diffParts(header);
+      if (!parts) continue;
+      const { container, headerChild } = parts;
+      const target = pullRequestTarget(pr, path, header);
+      const showCode = showCodeByPath.get(path) === true;
+      headerChild.dataset.ghpHeader = "";
+
+      // 折りたたんだときは、GitHub がコードの部分を外す。そのときはプレビューも出さない。
+      const collapsed = ![...container.children].some(
+        (child) => child !== headerChild && !child.classList.contains(PREVIEW_WRAP_CLASS));
+      container.classList.toggle(PREVIEWING_CLASS, !showCode && !collapsed);
+
+      let wrap = [...container.children].find((child) => child.classList.contains(PREVIEW_WRAP_CLASS));
+      if (!showCode && !collapsed && !wrap) {
+        wrap = document.createElement("div");
+        wrap.className = PREVIEW_WRAP_CLASS;
+        headerChild.after(wrap);
+        renderInline(wrap, target);
+      }
+      if (wrap) wrap.hidden = showCode || collapsed;
+
+      let controls = header.querySelector(`.${PR_CONTROLS_CLASS}`);
+      if (!controls) {
+        const viewed = header.querySelector('[data-telemetry-action$="toggle_viewed"], .js-reviewed-toggle');
+        const buttonClass = viewed?.className || "btn btn-sm";
+        controls = document.createElement("span");
+        controls.className = PR_CONTROLS_CLASS;
+        controls.style.cssText = "display:inline-flex;gap:8px;margin-right:8px;";
+        const toggle = makeHeaderButton(buttonClass, "", "差分のコードとプレビューを切り替える");
+        toggle.dataset.ghpToggle = "";
+        toggle.addEventListener("click", () => {
+          showCodeByPath.set(path, showCodeByPath.get(path) !== true);
+          ensurePullRequestPreviews();
+        });
+        const newTab = makeHeaderButton(buttonClass, "別タブ", "この HTML を新しいタブで表示");
+        newTab.addEventListener("click", () =>
+          withBusyButton(newTab, "別タブ", async () => openInNewTab(await buildOnce(target))));
+        controls.append(toggle, newTab);
+        if (viewed) viewed.before(controls);
+        else header.append(controls);
+      }
+      const toggle = controls.querySelector("[data-ghp-toggle]");
+      const label = showCode ? LABEL : "コード";
+      if (toggle.textContent !== label) toggle.textContent = label;
     }
   }
 
   function ensureButtons() {
     ensureBlobPageButton();
-    ensurePullRequestButtons();
+    ensurePullRequestPreviews();
   }
 
   // GitHub は画面を作り直しながらページを移るので、DOM の変化のたびにボタンを確かめる。

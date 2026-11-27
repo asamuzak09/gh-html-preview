@@ -1,21 +1,48 @@
 {
   "manifest_version": 3,
   "name": "GitHub HTML Preview (no token)",
-  "description": "GitHub で開いている HTML を、ログイン中のまま（トークンなし）で新しいタブに表示する。外部のサーバーへは送らない。",
-  "version": "0.2.0",
-  "permissions": ["storage"],
-  "host_permissions": ["https://github.com/*"],
-  "background": { "service_worker": "background.js" },
+  "description": "GitHub の HTML を、ログイン中のまま（トークンなし）で表示する。PR の差分ではコードの代わりにプレビューを出す。外部のサーバーへは送らない。",
+  "version": "0.3.0",
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "https://github.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
   "content_scripts": [
     {
-      "matches": ["https://github.com/*"],
-      "js": ["content.js"],
+      "matches": [
+        "https://github.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_idle"
     }
   ],
-  "action": { "default_title": "この HTML をプレビュー" },
-  "sandbox": { "pages": ["sandbox.html"] },
+  "action": {
+    "default_title": "この HTML をプレビュー"
+  },
+  "sandbox": {
+    "pages": [
+      "sandbox.html"
+    ]
+  },
   "content_security_policy": {
     "sandbox": "sandbox allow-scripts allow-forms allow-popups allow-modals; script-src 'self' 'unsafe-inline' 'unsafe-eval' https:; child-src 'self' https: data: blob:"
-  }
+  },
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "sandbox.html",
+        "sandbox.js"
+      ],
+      "matches": [
+        "https://github.com/*"
+      ]
+    }
+  ]
 }
